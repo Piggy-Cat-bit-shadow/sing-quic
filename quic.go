@@ -315,7 +315,7 @@ type ListenOptions struct {
 	DisableVersionNegotiationPackets bool
 	StatelessReset                   bool
 	PacketCodec                      quic.PacketCodec
-	PacketInterceptor                func(b []byte, addr net.Addr) bool
+	PacketInterceptor                func(b []byte, addr net.Addr, info quic.PacketInfo) bool
 }
 
 func Listen(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config) (Listener, error) {

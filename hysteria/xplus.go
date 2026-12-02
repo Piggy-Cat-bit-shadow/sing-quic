@@ -53,6 +53,12 @@ func (c *XPlusCodec) Decode(b []byte, _ net.Addr) ([]byte, bool) {
 	return data, true
 }
 
+func (c *XPlusCodec) Overhead() int { return xplusSaltLen }
+
+func (c *XPlusCodec) MaxDatagramSize() int { return 0 }
+
+func (c *XPlusCodec) OneToOne() bool { return true }
+
 func NewXPlusClientConn(conn net.Conn, key []byte) net.Conn {
 	return &XPlusClientConn{
 		Conn: conn,

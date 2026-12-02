@@ -111,6 +111,12 @@ func (g *GeckoCodec) randomPadLen(chunkLen int) uint16 {
 	return uint16(lo - base + rand2.IntN(g.maxPacketSize-lo+1))
 }
 
+func (g *GeckoCodec) Overhead() int { return salamanderSaltLen + geckoHeaderLen }
+
+func (g *GeckoCodec) MaxDatagramSize() int { return geckoMaxOnWireSize }
+
+func (g *GeckoCodec) OneToOne() bool { return false }
+
 func (g *GeckoCodec) Decode(b []byte, addr net.Addr) ([]byte, bool) {
 	data, decoded := g.salamander.Decode(b, addr)
 	if !decoded {
@@ -389,7 +395,7 @@ func (g *GeckoConn) Read(p []byte) (int, error) {
 			continue
 		}
 		out, ready := g.acceptChunk(msgID, chunkIdx, totalChunks, p[payloadStart:n])
-		if !ready {
+		if !ready || len(out) > len(p) {
 			continue
 		}
 		return copy(p, out), nil

@@ -175,7 +175,9 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 		if err != nil {
 			return E.Cause(err, "start realm server")
 		}
-		options.PacketInterceptor = punchConn.InterceptPacket
+		options.PacketInterceptor = func(b []byte, addr net.Addr, _ quic.PacketInfo) bool {
+			return punchConn.InterceptPacket(b, addr)
+		}
 	}
 	listener, err := qtls.ListenWithOptions(conn, s.tlsConfig, s.quicConfig, options)
 	if err != nil {

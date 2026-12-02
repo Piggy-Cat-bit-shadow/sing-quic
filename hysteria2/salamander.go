@@ -43,6 +43,12 @@ func (c *SalamanderCodec) Decode(b []byte, _ net.Addr) ([]byte, bool) {
 	return data, true
 }
 
+func (c *SalamanderCodec) Overhead() int { return salamanderSaltLen }
+
+func (c *SalamanderCodec) MaxDatagramSize() int { return 0 }
+
+func (c *SalamanderCodec) OneToOne() bool { return true }
+
 func salamanderXOR(dst, src []byte, key *[blake2b.Size256]byte, keyOffset int) int {
 	for len(src) > 0 {
 		n := subtle.XORBytes(dst, src, key[keyOffset:])
