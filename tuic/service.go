@@ -9,6 +9,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -44,14 +45,19 @@ type ServiceHandler interface {
 	N.UDPConnectionHandlerEx
 }
 
+// userTable is the pair a session authenticates against, replaced as a unit.
+type userTable[U comparable] struct {
+	userMap     map[[16]byte]U
+	passwordMap map[U]string
+}
+
 type Service[U comparable] struct {
 	ctx               context.Context
 	logger            logger.Logger
 	tlsConfig         aTLS.ServerConfig
 	heartbeat         time.Duration
 	quicConfig        *quic.Config
-	userMap           map[[16]byte]U
-	passwordMap       map[U]string
+	users             atomic.Pointer[userTable[U]]
 	congestionControl string
 	authTimeout       time.Duration
 	udpTimeout        time.Duration
@@ -83,18 +89,22 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 	default:
 		return nil, E.New("unknown congestion control algorithm: ", options.CongestionControl)
 	}
-	return &Service[U]{
+	service := &Service[U]{
 		ctx:               options.Context,
 		logger:            options.Logger,
 		tlsConfig:         options.TLSConfig,
 		heartbeat:         options.Heartbeat,
 		quicConfig:        quicConfig,
-		userMap:           make(map[[16]byte]U),
 		congestionControl: options.CongestionControl,
 		authTimeout:       options.AuthTimeout,
 		udpTimeout:        options.UDPTimeout,
 		handler:           options.Handler,
-	}, nil
+	}
+	service.users.Store(&userTable[U]{
+		userMap:     make(map[[16]byte]U),
+		passwordMap: make(map[U]string),
+	})
+	return service, nil
 }
 
 func (s *Service[U]) UpdateUsers(userList []U, uuidList [][16]byte, passwordList []string) {
@@ -104,8 +114,10 @@ func (s *Service[U]) UpdateUsers(userList []U, uuidList [][16]byte, passwordList
 		userMap[uuidList[index]] = userList[index]
 		passwordMap[userList[index]] = passwordList[index]
 	}
-	s.userMap = userMap
-	s.passwordMap = passwordMap
+	// One store, one consistent pair: a handshake loads the table once, so it can never read a
+	// user from one update beside a password from another. The maps used to be replaced in
+	// sequence, which is exactly the window a concurrent UpdateUsers opened.
+	s.users.Store(&userTable[U]{userMap: userMap, passwordMap: passwordMap})
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -241,12 +253,13 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		}
 		var userUUID [16]byte
 		copy(userUUID[:], buffer.Range(2, 2+16))
-		user, loaded := s.userMap[userUUID]
+		users := s.users.Load()
+		user, loaded := users.userMap[userUUID]
 		if !loaded {
 			return E.New("authentication: unknown user ", uuid.UUID(userUUID))
 		}
 		handshakeState := s.quicConn.ConnectionState()
-		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(s.passwordMap[user]), 32)
+		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(users.passwordMap[user]), 32)
 		if err != nil {
 			return E.Cause(err, "authentication: export keying material")
 		}
