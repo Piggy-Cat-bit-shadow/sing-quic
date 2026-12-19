@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
@@ -46,12 +47,12 @@ type QUICOptions struct {
 	// legitimately replace (ChromeParrot pins a fingerprint size), while a ceiling
 	// describes the tunnel underneath and must survive every replacement.
 	//
-	// 0 means no ceiling. The value is passed through unchanged - in particular it
-	// is NOT raised to the QUIC minimum. A path that cannot carry a 1200-byte
-	// Initial packet cannot carry a QUIC handshake at all, and the caller that
-	// established that is the one that has to refuse the configuration, with a
-	// message naming the tunnel. Raising it here would send a packet the caller
-	// proved the path drops, and the failure would surface far from its cause.
+	// 0 means no ceiling. A non-zero value must be in [1200, 65535]:
+	// ValidateQUICOptions rejects a value below the QUIC minimum instead of
+	// raising it (a path that cannot carry a 1200-byte Initial packet cannot
+	// carry a QUIC handshake at all, and the caller must name that tunnel) and
+	// rejects a value that would wrap when narrowed to uint16 instead of
+	// clamping it.
 	InitialPacketSizeCeiling int
 	DisablePathMTUDiscovery  bool
 }
@@ -81,7 +82,59 @@ type EarlyListener interface {
 	Addr() net.Addr
 }
 
+// ValidateQUICOptions rejects the values ApplyQUICOptions cannot carry without
+// narrowing them. The two packet sizes are int in QUICOptions and uint16 in
+// quic-go: 65536 would wrap to zero (removing a ceiling or falling back to the
+// library default), a negative value would be ignored, and anything in (0, 1200)
+// would be silently raised by quic-go. Those are configuration errors, not
+// values to clamp or ignore.
+//
+// Zero keeps its "unset / use the library default" meaning for the packet
+// sizes, durations and stream limit. Everything accepted here is forwarded
+// unchanged.
+func ValidateQUICOptions(options QUICOptions) error {
+	for _, field := range []struct {
+		name  string
+		value int
+	}{
+		{"initial_packet_size", options.InitialPacketSize},
+		{"initial_packet_size_ceiling", options.InitialPacketSizeCeiling},
+	} {
+		if field.value == 0 {
+			continue
+		}
+		if field.value < minimumInitialPacketSize {
+			return E.New(field.name, " must be 0 (unset) or at least ",
+				minimumInitialPacketSize, ", got ", field.value,
+				"; a value below the QUIC minimum cannot be honoured and must not be clamped")
+		}
+		if field.value > maxUint16 {
+			return E.New(field.name, " must not exceed ", maxUint16, ", got ", field.value,
+				"; a larger value would wrap when narrowed to the QUIC packet size")
+		}
+	}
+	if options.MaxConcurrentStreams < 0 {
+		return E.New("max_concurrent_streams must not be negative, got ",
+			options.MaxConcurrentStreams)
+	}
+	if options.IdleTimeout < 0 {
+		return E.New("idle_timeout must not be negative, got ", options.IdleTimeout)
+	}
+	if options.KeepAlivePeriod < 0 {
+		return E.New("keep_alive_period must not be negative, got ", options.KeepAlivePeriod)
+	}
+	return nil
+}
+
+// ApplyQUICOptions applies an option set to quicConfig. Invalid numeric bounds
+// leave the config untouched instead of being narrowed or ignored field by
+// field; call ValidateQUICOptions first to receive the error (the NewClient /
+// NewService constructors do exactly that). The void return is kept for
+// existing callers.
 func ApplyQUICOptions(quicConfig *quic.Config, options QUICOptions) {
+	if err := ValidateQUICOptions(options); err != nil {
+		return
+	}
 	if options.StreamReceiveWindow != 0 {
 		quicConfig.InitialStreamReceiveWindow = options.StreamReceiveWindow
 		quicConfig.MaxStreamReceiveWindow = options.StreamReceiveWindow
@@ -125,25 +178,22 @@ func ApplyQUICOptions(quicConfig *quic.Config, options QUICOptions) {
 		quicConfig.InitialPacketSize = uint16(options.InitialPacketSize)
 	}
 	if options.InitialPacketSizeCeiling > 0 {
-		// Passed through as an integer and converted once, so a caller that
-		// computed a value the field cannot hold sees it here rather than as a
-		// silently truncated ceiling. The field is a uint16 in quic-go because a
-		// UDP payload cannot exceed 65535 bytes; anything larger is a caller error,
-		// and clamping it to the maximum is the conservative direction (a smaller
-		// ceiling is never less safe than a larger one).
-		if options.InitialPacketSizeCeiling > maxUint16 {
-			quicConfig.InitialPacketSizeCeiling = maxUint16
-		} else {
-			quicConfig.InitialPacketSizeCeiling = uint16(options.InitialPacketSizeCeiling)
-		}
+		quicConfig.InitialPacketSizeCeiling = uint16(options.InitialPacketSizeCeiling)
 	}
 	if options.DisablePathMTUDiscovery {
 		quicConfig.DisablePathMTUDiscovery = true
 	}
 }
 
-// maxUint16 is the largest value quic.Config.InitialPacketSizeCeiling can hold.
-const maxUint16 = 1<<16 - 1
+const (
+	// minimumInitialPacketSize is QUIC's minimum Initial datagram size
+	// (RFC 9000 section 14.1); quic-go raises a smaller explicit value, so it
+	// cannot be honoured.
+	minimumInitialPacketSize = 1200
+	// maxUint16 is the largest value quic.Config.InitialPacketSize and
+	// InitialPacketSizeCeiling can hold.
+	maxUint16 = 1<<16 - 1
+)
 
 func SetDesiredBufferSizes(conn any) {
 	socket, isSyscallConn := common.Cast[syscall.Conn](conn)

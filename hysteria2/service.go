@@ -91,6 +91,9 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		KeepAlivePeriod:                hysteria.DefaultKeepAlivePeriod,
 		DisablePathManager:             true,
 	}
+	if err := qtls.ValidateQUICOptions(options.QUICOptions); err != nil {
+		return nil, err
+	}
 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	bbrProfile := congestion_meta2.ProfileStandard
 	if options.BBRProfile != "" {

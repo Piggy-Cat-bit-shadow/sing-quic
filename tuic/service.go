@@ -81,6 +81,9 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		MaxIncomingUniStreams:   1 << 60,
 		DisablePathManager:      true,
 	}
+	if err := qtls.ValidateQUICOptions(options.QUICOptions); err != nil {
+		return nil, err
+	}
 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	switch options.CongestionControl {
 	case "":

@@ -71,28 +71,3 @@ func TestApplyQUICOptionsKeepsTheCeilingAndThePMTUDPolicyIndependent(t *testing.
 		})
 	}
 }
-
-// TestApplyQUICOptionsDoesNotRaiseASmallCeiling documents the boundary rather than leaving
-// it to be discovered: a ceiling below the QUIC minimum is passed through as written and
-// NOT raised to 1200.
-//
-// Raising it here would be the one thing a ceiling must never do - send a packet the
-// caller proved the path drops - and it would move the failure away from the caller that
-// can still do something about it (refusing the configuration and naming the tunnel) to a
-// handshake timeout with no explanation.
-func TestApplyQUICOptionsDoesNotRaiseASmallCeiling(t *testing.T) {
-	config := &quic.Config{}
-	ApplyQUICOptions(config, QUICOptions{InitialPacketSizeCeiling: 1100})
-	require.Equal(t, uint16(1100), config.InitialPacketSizeCeiling,
-		"a caller that proved the path carries 1100 bytes must be told so, not overruled")
-}
-
-// TestApplyQUICOptionsClampsOnlyAnImpossibleCeiling covers the one input the field cannot
-// hold. A UDP payload cannot exceed 65535 bytes, so a larger ceiling is a caller error;
-// clamping DOWN is the conservative direction, because a smaller ceiling is never less
-// safe than a larger one.
-func TestApplyQUICOptionsClampsOnlyAnImpossibleCeiling(t *testing.T) {
-	config := &quic.Config{}
-	ApplyQUICOptions(config, QUICOptions{InitialPacketSizeCeiling: 70000})
-	require.Equal(t, uint16(65535), config.InitialPacketSizeCeiling)
-}

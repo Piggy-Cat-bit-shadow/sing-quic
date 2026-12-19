@@ -100,6 +100,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		KeepAlivePeriod:                hysteria.DefaultKeepAlivePeriod,
 		ChromeParrot:                   options.ChromeParrot,
 	}
+	if err := qtls.ValidateQUICOptions(options.QUICOptions); err != nil {
+		return nil, err
+	}
 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	if len(options.TLSConfig.NextProtos()) == 0 {
 		options.TLSConfig.SetNextProtos([]string{http3.NextProtoH3})
