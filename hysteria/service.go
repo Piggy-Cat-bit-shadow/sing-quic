@@ -150,11 +150,12 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 			return
 		}
 		session := &serverSession[U]{
-			Service:    s,
-			ctx:        s.ctx,
-			quicConn:   connection,
-			connDone:   make(chan struct{}),
-			udpConnMap: make(map[uint32]*udpPacketConn),
+			Service:        s,
+			ctx:            s.ctx,
+			quicConn:       connection,
+			connDone:       make(chan struct{}),
+			udpConnMap:     make(map[uint32]*udpPacketConn),
+			fragmentBudget: newUDPConnectionFragmentBudget(),
 		}
 		go session.handleConnection()
 	}
@@ -162,15 +163,16 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 
 type serverSession[U comparable] struct {
 	*Service[U]
-	ctx          context.Context
-	quicConn     *quic.Conn
-	connAccess   sync.Mutex
-	connDone     chan struct{}
-	connErr      error
-	authUser     U
-	udpAccess    sync.RWMutex
-	udpConnMap   map[uint32]*udpPacketConn
-	udpSessionID uint32
+	ctx            context.Context
+	quicConn       *quic.Conn
+	connAccess     sync.Mutex
+	connDone       chan struct{}
+	connErr        error
+	authUser       U
+	udpAccess      sync.RWMutex
+	udpConnMap     map[uint32]*udpPacketConn
+	udpSessionID   uint32
+	fragmentBudget *udpFragmentBudget
 }
 
 func (s *serverSession[U]) handleConnection() {
@@ -257,6 +259,7 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 			stream.Close()
 			s.removeUDPSession(sessionID, udpConn)
 		})
+		udpConn.defragger.setConnectionBudget(s.fragmentBudget)
 		s.udpAccess.Lock()
 		s.udpSessionID++
 		sessionID = s.udpSessionID

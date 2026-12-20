@@ -332,12 +332,13 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	}
 	quicConn.SetCongestionControl(hyCC.NewBrutalSender(min(serverHello.RecvBPS, c.sendBPS), quicConn.InitialPacketSize(), c.brutalDebug, c.logger))
 	conn := &clientQUICConnection{
-		quicConn:    quicConn,
-		rawConn:     rawConn,
-		connDone:    make(chan struct{}),
-		udpDisabled: !(quicConn.ConnectionState().SupportsDatagrams.Local && quicConn.ConnectionState().SupportsDatagrams.Remote),
-		udpConnMap:  make(map[uint32]*udpPacketConn),
-		closeIdle:   &c.closeIdle,
+		quicConn:       quicConn,
+		rawConn:        rawConn,
+		connDone:       make(chan struct{}),
+		udpDisabled:    !(quicConn.ConnectionState().SupportsDatagrams.Local && quicConn.ConnectionState().SupportsDatagrams.Remote),
+		udpConnMap:     make(map[uint32]*udpPacketConn),
+		closeIdle:      &c.closeIdle,
+		fragmentBudget: newUDPConnectionFragmentBudget(),
 	}
 	if !c.udpDisabled {
 		go c.loopMessages(conn)
@@ -409,6 +410,7 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 		stream.Close()
 		conn.releaseUDPSession(response.UDPSessionID, clientPacketConn)
 	})
+	clientPacketConn.defragger.setConnectionBudget(conn.fragmentBudget)
 	conn.access.Lock()
 	select {
 	case <-conn.connDone:
@@ -492,15 +494,16 @@ type clientOffer struct {
 }
 
 type clientQUICConnection struct {
-	quicConn    *quic.Conn
-	rawConn     io.Closer
-	connDone    chan struct{}
-	connErr     error
-	udpDisabled bool
-	access      sync.RWMutex
-	udpConnMap  map[uint32]*udpPacketConn
-	streams     int
-	closeIdle   *atomic.Bool
+	quicConn       *quic.Conn
+	rawConn        io.Closer
+	connDone       chan struct{}
+	connErr        error
+	udpDisabled    bool
+	access         sync.RWMutex
+	udpConnMap     map[uint32]*udpPacketConn
+	streams        int
+	closeIdle      *atomic.Bool
+	fragmentBudget *udpFragmentBudget
 }
 
 func (c *clientQUICConnection) active() bool {
