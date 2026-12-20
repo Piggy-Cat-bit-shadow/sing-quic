@@ -2,8 +2,11 @@ package realm
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +36,90 @@ func TestDiscoverReturnsPromptlyOnContextCancel(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, elapsed, 300*time.Millisecond,
 		"Discover must return when its context is cancelled, not after the first 500ms STUN timeout")
+}
+
+// cancelRacePacketConn deterministically forces the interleaving where the
+// cancellation callback installs its immediate read deadline and completes
+// before the next attempt installs a future deadline. Without serializing all
+// deadline writes, the attempt overwrites the immediate deadline and the read
+// blocks for its full 500ms/2s/4s timeout.
+type cancelRacePacketConn struct {
+	net.PacketConn
+	cancel        func()
+	cancelOnWrite int
+
+	mu              sync.Mutex
+	writes          int
+	cancelTriggered bool
+	immediate       chan struct{}
+	immediateOnce   sync.Once
+}
+
+func (c *cancelRacePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	writeNumber := c.writes
+	c.mu.Unlock()
+	if writeNumber == c.cancelOnWrite {
+		c.mu.Lock()
+		c.cancelTriggered = true
+		c.mu.Unlock()
+		c.cancel()
+		select {
+		case <-c.immediate:
+		case <-time.After(2 * time.Second):
+			return 0, errors.New("cancellation callback never installed its immediate read deadline")
+		}
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *cancelRacePacketConn) SetReadDeadline(deadline time.Time) error {
+	err := c.PacketConn.SetReadDeadline(deadline)
+	c.mu.Lock()
+	triggered := c.cancelTriggered
+	c.mu.Unlock()
+	if triggered && !deadline.IsZero() && time.Until(deadline) <= 200*time.Millisecond {
+		c.immediateOnce.Do(func() { close(c.immediate) })
+	}
+	return err
+}
+
+func TestDiscoverCancelInterleavesWithAttemptDeadline(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		cancelOnWrite int
+		maxElapsed    time.Duration
+	}{
+		{name: "first attempt after cancel", cancelOnWrite: 1, maxElapsed: 300 * time.Millisecond},
+		{name: "second attempt after retry", cancelOnWrite: 2, maxElapsed: 1200 * time.Millisecond},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer server.Close()
+			client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer client.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := &cancelRacePacketConn{
+				PacketConn:    client,
+				cancel:        cancel,
+				cancelOnWrite: testCase.cancelOnWrite,
+				immediate:     make(chan struct{}),
+			}
+			serverAddr := server.LocalAddr().(*net.UDPAddr).AddrPort()
+			started := time.Now()
+			_, err = Discover(ctx, conn, []netip.AddrPort{serverAddr})
+			elapsed := time.Since(started)
+			require.Error(t, err)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Less(t, elapsed, testCase.maxElapsed,
+				fmt.Sprintf("Discover blocked %v after cancellation interleaved with the next attempt deadline", elapsed))
+		})
+	}
 }
 
 func TestPunchPacketRoundTripAndValidation(t *testing.T) {

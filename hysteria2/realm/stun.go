@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-quic/hysteria2/internal/stun"
@@ -79,22 +80,40 @@ func Discover(ctx context.Context, conn net.PacketConn, servers []netip.AddrPort
 		return nil, err
 	}
 	// ReadFrom cannot select on ctx, so cancel a blocked read by moving its
-	// deadline. Wait for a callback that already started before clearing the
-	// deadline again, or it could clear the deadline after we return.
+	// deadline. Every deadline write (attempt installs, the cancellation
+	// callback and the final reset) is serialized on deadlineAccess: a callback
+	// that already ran once must not be overwritten by the next attempt's future
+	// deadline. If cancellation won the race before an install, the install
+	// itself sets the immediate deadline instead.
+	var deadlineAccess sync.Mutex
+	canceled := false
+	setReadDeadline := func(deadline time.Time) error {
+		deadlineAccess.Lock()
+		defer deadlineAccess.Unlock()
+		if canceled {
+			deadline = time.Now()
+		}
+		return conn.SetReadDeadline(deadline)
+	}
 	watchDone := make(chan struct{})
 	stopWatch := context.AfterFunc(ctx, func() {
+		deadlineAccess.Lock()
+		canceled = true
 		_ = conn.SetReadDeadline(time.Now())
 		close(watchDone)
+		deadlineAccess.Unlock()
 	})
 	defer func() {
 		if !stopWatch() {
 			<-watchDone
 		}
+		deadlineAccess.Lock()
 		_ = conn.SetReadDeadline(time.Time{})
+		deadlineAccess.Unlock()
 	}()
 	buffer := make([]byte, 1500)
 	runAttempt := func(deadline time.Time, pending map[stun.TransactionID]struct{}) ([]netip.AddrPort, error) {
-		err := conn.SetReadDeadline(deadline)
+		err := setReadDeadline(deadline)
 		if err != nil {
 			return nil, E.Cause(err, "set read deadline")
 		}

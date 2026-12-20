@@ -291,11 +291,6 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	var sessionID uint16
-	var clientPacketConn *udpPacketConn
-	clientPacketConn = newUDPPacketConn(c.ctx, conn.quicConn, c.udpStream, false, func() {
-		conn.releaseUDPSession(sessionID, clientPacketConn)
-	})
 	conn.access.Lock()
 	select {
 	case <-conn.connDone:
@@ -303,12 +298,30 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		return nil, E.Errors(conn.connErr, os.ErrClosed)
 	default:
 	}
-	sessionID = conn.udpSessionID
-	conn.udpSessionID++
+	sessionID, allocated := conn.allocateUDPSessionIDLocked()
+	if !allocated {
+		conn.access.Unlock()
+		return nil, E.New("too many UDP sessions")
+	}
+	var clientPacketConn *udpPacketConn
+	clientPacketConn = newUDPPacketConn(c.ctx, conn.quicConn, c.udpStream, false, func() {
+		conn.releaseUDPSession(sessionID, clientPacketConn)
+	})
+	clientPacketConn.sessionID = sessionID
 	conn.udpConnMap[sessionID] = clientPacketConn
 	conn.access.Unlock()
-	clientPacketConn.sessionID = sessionID
 	return clientPacketConn, nil
+}
+
+func (c *clientQUICConnection) allocateUDPSessionIDLocked() (uint16, bool) {
+	for i := 0; i < 1<<16; i++ {
+		id := c.udpSessionID
+		c.udpSessionID++
+		if _, exists := c.udpConnMap[id]; !exists {
+			return id, true
+		}
+	}
+	return 0, false
 }
 
 func (c *Client) CloseWithError(err error) error {

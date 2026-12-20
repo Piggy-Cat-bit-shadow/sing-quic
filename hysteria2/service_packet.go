@@ -36,24 +36,43 @@ func (s *serverSession[U]) handleMessage(data []byte) error {
 
 func (s *serverSession[U]) handleUDPMessage(message *udpMessage) {
 	sessionID := message.sessionID
-	s.udpAccess.RLock()
-	udpConn, loaded := s.udpConnMap[sessionID]
-	s.udpAccess.RUnlock()
-	if !loaded || common.Done(udpConn.ctx) {
-		user, _ := s.authenticatedUser()
+	user, _ := s.authenticatedUser()
+	udpConn, created := s.getOrCreateUDPSession(sessionID, func() *udpPacketConn {
 		var newConn *udpPacketConn
 		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, user), s.quicConn, func() {
 			s.removeUDPSession(sessionID, newConn)
 		})
 		newConn.sessionID = sessionID
-		s.udpAccess.Lock()
-		s.udpConnMap[sessionID] = newConn
-		s.udpAccess.Unlock()
-		newCtx, wrappedConn := canceler.NewPacketConn(newConn.ctx, newConn, s.udpTimeout)
+		return newConn
+	})
+	if udpConn == nil {
+		message.releaseMessage()
+		return
+	}
+	if created {
+		newCtx, wrappedConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
 		go s.handler.NewPacketConnectionEx(newCtx, wrappedConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(message.destination).Unwrap(), nil)
-		udpConn = newConn
 	}
 	udpConn.inputPacket(message)
+}
+
+func (s *serverSession[U]) getOrCreateUDPSession(sessionID uint32, create func() *udpPacketConn) (*udpPacketConn, bool) {
+	s.udpAccess.Lock()
+	defer s.udpAccess.Unlock()
+	if s.connDone != nil {
+		select {
+		case <-s.connDone:
+			return nil, false
+		default:
+		}
+	}
+	udpConn, loaded := s.udpConnMap[sessionID]
+	if loaded && !common.Done(udpConn.ctx) {
+		return udpConn, false
+	}
+	newConn := create()
+	s.udpConnMap[sessionID] = newConn
+	return newConn, true
 }
 
 // removeUDPSession removes only the exact packet connection that registered

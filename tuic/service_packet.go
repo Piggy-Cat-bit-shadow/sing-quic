@@ -54,23 +54,45 @@ func (s *serverSession[U]) handleMessage(data []byte) error {
 
 func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool) {
 	sessionID := message.sessionID
-	s.udpAccess.RLock()
-	udpConn, loaded := s.udpConnMap[sessionID]
-	s.udpAccess.RUnlock()
-	if !loaded || common.Done(udpConn.ctx) {
+	udpConn, created := s.getOrCreateUDPSession(sessionID, func() *udpPacketConn {
 		var newConn *udpPacketConn
 		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
 			s.removeUDPSession(sessionID, newConn)
 		})
 		newConn.sessionID = sessionID
-		s.udpAccess.Lock()
-		s.udpConnMap[sessionID] = newConn
-		s.udpAccess.Unlock()
-		newCtx, wrappedConn := canceler.NewPacketConn(newConn.ctx, newConn, s.udpTimeout)
+		return newConn
+	})
+	if udpConn == nil {
+		message.releaseMessage()
+		return
+	}
+	if created {
+		newCtx, wrappedConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
 		go s.handler.NewPacketConnectionEx(newCtx, wrappedConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), message.destination, nil)
-		udpConn = newConn
 	}
 	udpConn.inputPacket(message)
+}
+
+// getOrCreateUDPSession keeps the lookup and insertion in one locked section
+// so concurrent first packets for one session ID cannot each create a handler
+// and overwrite each other in the map.
+func (s *serverSession[U]) getOrCreateUDPSession(sessionID uint16, create func() *udpPacketConn) (*udpPacketConn, bool) {
+	s.udpAccess.Lock()
+	defer s.udpAccess.Unlock()
+	if s.connDone != nil {
+		select {
+		case <-s.connDone:
+			return nil, false
+		default:
+		}
+	}
+	udpConn, loaded := s.udpConnMap[sessionID]
+	if loaded && !common.Done(udpConn.ctx) {
+		return udpConn, false
+	}
+	newConn := create()
+	s.udpConnMap[sessionID] = newConn
+	return newConn, true
 }
 
 // removeUDPSession deletes only the exact packet connection that registered

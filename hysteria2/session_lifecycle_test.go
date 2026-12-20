@@ -1,6 +1,9 @@
 package hysteria2
 
 import (
+	"context"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -33,4 +36,60 @@ func TestHysteria2RemoveUDPSessionOnlyRemovesExactOwner(t *testing.T) {
 	session.removeUDPSession(7, newConn)
 	require.NotContains(t, session.udpConnMap, uint32(7),
 		"the owning session still removes itself normally")
+}
+
+func TestHysteria2ConcurrentFirstUDPMessageCreatesOneSession(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previousProcs)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &serverSession[int]{udpConnMap: make(map[uint32]*udpPacketConn)}
+	var createCalls atomic.Int32
+	create := func() *udpPacketConn {
+		createCalls.Add(1)
+		runtime.Gosched()
+		return &udpPacketConn{ctx: ctx}
+	}
+	const workers = 16
+	start := make(chan struct{})
+	results := make(chan *udpPacketConn, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			conn, _ := session.getOrCreateUDPSession(7, create)
+			results <- conn
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	first := <-results
+	for conn := range results {
+		require.Same(t, first, conn, "all concurrent first packets must share one session")
+	}
+	require.EqualValues(t, 1, createCalls.Load(),
+		"concurrent first UDP packets must not each create a handler")
+	require.Len(t, session.udpConnMap, 1)
+	require.Same(t, first, session.udpConnMap[7])
+}
+
+func TestHysteria2ClosedConnectionDoesNotCreateNewUDPSession(t *testing.T) {
+	connDone := make(chan struct{})
+	close(connDone)
+	session := &serverSession[int]{
+		connDone:   connDone,
+		udpConnMap: make(map[uint32]*udpPacketConn),
+	}
+	created := false
+	udpConn, isNew := session.getOrCreateUDPSession(1, func() *udpPacketConn {
+		created = true
+		return &udpPacketConn{ctx: context.Background()}
+	})
+	require.Nil(t, udpConn)
+	require.False(t, isNew)
+	require.False(t, created, "a datagram racing connection close must not spawn a new session handler")
+	require.Empty(t, session.udpConnMap)
 }
