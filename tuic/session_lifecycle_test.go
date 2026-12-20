@@ -115,3 +115,22 @@ func TestTUICClosedConnectionDoesNotCreateNewUDPSession(t *testing.T) {
 	require.False(t, created, "a datagram racing connection close must not spawn a new session handler")
 	require.Empty(t, session.udpConnMap)
 }
+
+func TestTUICClientSessionMapReturnsToEmptyAcrossIDWrap(t *testing.T) {
+	closeIdle := atomic.Bool{}
+	conn := &clientQUICConnection{
+		udpConnMap: make(map[uint16]*udpPacketConn),
+		closeIdle:  &closeIdle,
+	}
+	for i := 0; i < 1<<16+1024; i++ {
+		conn.access.Lock()
+		id, allocated := conn.allocateUDPSessionIDLocked()
+		require.True(t, allocated)
+		packetConn := &udpPacketConn{}
+		conn.udpConnMap[id] = packetConn
+		conn.access.Unlock()
+		conn.releaseUDPSession(id, packetConn)
+	}
+	require.Empty(t, conn.udpConnMap,
+		"closing every session must return the 16-bit map to empty across ID wrap")
+}

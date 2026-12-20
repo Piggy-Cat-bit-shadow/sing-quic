@@ -88,8 +88,14 @@ func (m *udpMessage) headerSize() int {
 
 func fragUDPMessage(message *udpMessage, maxPacketSize int) []*udpMessage {
 	udpMTU := maxPacketSize - message.headerSize()
+	if udpMTU <= 0 {
+		return nil
+	}
 	if message.data.Len() <= udpMTU {
 		return []*udpMessage{message}
+	}
+	if message.data.Len() > udpMTU*math.MaxUint8 {
+		return nil
 	}
 	var fragments []*udpMessage
 	originPacket := message.data.Bytes()
@@ -131,6 +137,9 @@ type udpPacketConn struct {
 	udpMTU          int
 	packetId        atomic.Uint32
 	closeOnce       sync.Once
+	cleanupOnce     sync.Once
+	stateAccess     sync.Mutex
+	closed          bool
 	isServer        bool
 	defragger       *udpDefragger
 	onDestroy       func()
@@ -279,6 +288,18 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *udpPacketConn) inputPacket(message *udpMessage) {
+	c.stateAccess.Lock()
+	defer c.stateAccess.Unlock()
+	if c.closed {
+		message.releaseMessage()
+		return
+	}
+	select {
+	case <-c.ctx.Done():
+		message.releaseMessage()
+		return
+	default:
+	}
 	if message.fragmentTotal <= 1 {
 		select {
 		case c.data <- message:
@@ -298,6 +319,9 @@ func (c *udpPacketConn) inputPacket(message *udpMessage) {
 }
 
 func (c *udpPacketConn) writePackets(messages []*udpMessage) error {
+	if len(messages) == 0 {
+		return E.New("too many UDP fragments")
+	}
 	defer releaseMessages(messages)
 	for _, message := range messages {
 		err := c.writePacket(message)
@@ -342,6 +366,7 @@ func (c *udpPacketConn) Close() error {
 
 func (c *udpPacketConn) closeWithError(err error) {
 	c.cancel(err)
+	c.releaseResources()
 	if !c.isServer {
 		buffer := buf.NewSize(4)
 		defer buffer.Release()
@@ -355,6 +380,26 @@ func (c *udpPacketConn) closeWithError(err error) {
 		defer sendStream.Close()
 		sendStream.Write(buffer.Bytes())
 	}
+}
+
+func (c *udpPacketConn) releaseResources() {
+	c.cleanupOnce.Do(func() {
+		c.stateAccess.Lock()
+		defer c.stateAccess.Unlock()
+		c.closed = true
+		for {
+			select {
+			case message := <-c.data:
+				message.releaseMessage()
+			default:
+				if c.defragger != nil {
+					c.defragger.clear()
+				}
+				c.readDeadline.Set(time.Time{})
+				return
+			}
+		}
+	})
 }
 
 func (c *udpPacketConn) LocalAddr() net.Addr {
@@ -376,6 +421,7 @@ func (c *udpPacketConn) SetWriteDeadline(t time.Time) error {
 
 type udpDefragger struct {
 	packetMap *cache.LruCache[uint16, *packetItem]
+	access    sync.Mutex
 }
 
 func newUDPDefragger() *udpDefragger {
@@ -397,6 +443,8 @@ type packetItem struct {
 }
 
 func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
+	d.access.Lock()
+	defer d.access.Unlock()
 	if m.fragmentTotal <= 1 {
 		return m
 	}
@@ -445,6 +493,16 @@ func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
 	}
 	item.messages = nil
 	return nil
+}
+
+func (d *udpDefragger) clear() {
+	d.access.Lock()
+	defer d.access.Unlock()
+	var keys []uint16
+	d.packetMap.Range(func(key uint16, _ *packetItem) { keys = append(keys, key) })
+	for _, key := range keys {
+		d.packetMap.Delete(key)
+	}
 }
 
 func newPacketItem() *packetItem {

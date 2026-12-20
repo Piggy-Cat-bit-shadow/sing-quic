@@ -93,3 +93,21 @@ func TestHysteria2ClosedConnectionDoesNotCreateNewUDPSession(t *testing.T) {
 	require.False(t, created, "a datagram racing connection close must not spawn a new session handler")
 	require.Empty(t, session.udpConnMap)
 }
+
+func TestHysteria2ClientSessionMapReturnsToEmpty(t *testing.T) {
+	closeIdle := atomic.Bool{}
+	conn := &clientQUICConnection{
+		udpConnMap: make(map[uint32]*udpPacketConn),
+		closeIdle:  &closeIdle,
+	}
+	for i := 0; i < 4096; i++ {
+		id := uint32(i)
+		packetConn := &udpPacketConn{}
+		conn.access.Lock()
+		conn.udpConnMap[id] = packetConn
+		conn.access.Unlock()
+		conn.releaseUDPSession(id, packetConn)
+	}
+	require.Empty(t, conn.udpConnMap,
+		"closing every session must return the connection map to empty")
+}
