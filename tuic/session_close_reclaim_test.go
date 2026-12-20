@@ -12,9 +12,7 @@ import (
 )
 
 func tuicDefraggerEntries(conn *udpPacketConn) int {
-	count := 0
-	conn.defragger.packetMap.Range(func(uint16, *packetItem) { count++ })
-	return count
+	return conn.defragger.entryCount()
 }
 
 func TestTUICUDPMessageConnCloseReclaimsQueuedAndFragmentState(t *testing.T) {

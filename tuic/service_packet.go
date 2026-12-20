@@ -75,16 +75,11 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool)
 		existing := s.udpConnMap[sessionID]
 		s.udpAccess.RUnlock()
 		if existing == nil || common.Done(existing.ctx) {
-			if s.pendingMessages == nil {
-				s.pendingMessages = make(map[uint16][]*udpMessage)
-			}
-			pending := s.pendingMessages[sessionID]
-			if len(pending) >= maxPendingTUICFragmentsPerSession {
+			if !s.addPendingLocked(sessionID, message) {
 				s.pendingAccess.Unlock()
 				message.releaseMessage()
 				return
 			}
-			s.pendingMessages[sessionID] = append(pending, message)
 			s.pendingAccess.Unlock()
 			return
 		}
@@ -93,16 +88,13 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool)
 		return
 	}
 	s.pendingAccess.Lock()
-	var pending []*udpMessage
-	if s.pendingMessages != nil {
-		pending = s.pendingMessages[sessionID]
-		delete(s.pendingMessages, sessionID)
-	}
+	pending := s.takePendingLocked(sessionID)
 	udpConn, created := s.getOrCreateUDPSession(sessionID, func() *udpPacketConn {
 		var newConn *udpPacketConn
 		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
 			s.removeUDPSession(sessionID, newConn)
 		})
+		newConn.defragger.setConnectionBudget(s.fragmentBudget)
 		newConn.sessionID = sessionID
 		return newConn
 	})

@@ -210,11 +210,12 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	}
 	setCongestion(c.ctx, quicConn, c.congestionControl)
 	conn := &clientQUICConnection{
-		quicConn:   quicConn,
-		rawConn:    udpConn,
-		connDone:   make(chan struct{}),
-		udpConnMap: make(map[uint16]*udpPacketConn),
-		closeIdle:  &c.closeIdle,
+		quicConn:       quicConn,
+		rawConn:        udpConn,
+		connDone:       make(chan struct{}),
+		udpConnMap:     make(map[uint16]*udpPacketConn),
+		closeIdle:      &c.closeIdle,
+		fragmentBudget: newUDPConnectionFragmentBudget(),
 	}
 	// The authentication write belongs to the CREATION. Running it here, before the offer is
 	// published, is what keeps the authentication stage inside the creation admission: a session
@@ -319,6 +320,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	clientPacketConn = newUDPPacketConn(c.ctx, conn.quicConn, c.udpStream, false, func() {
 		conn.releaseUDPSession(sessionID, clientPacketConn)
 	})
+	clientPacketConn.defragger.setConnectionBudget(conn.fragmentBudget)
 	clientPacketConn.sessionID = sessionID
 	conn.udpConnMap[sessionID] = clientPacketConn
 	conn.access.Unlock()
@@ -388,15 +390,16 @@ type clientOffer struct {
 }
 
 type clientQUICConnection struct {
-	quicConn     *quic.Conn
-	rawConn      io.Closer
-	connDone     chan struct{}
-	connErr      error
-	access       sync.RWMutex
-	udpConnMap   map[uint16]*udpPacketConn
-	udpSessionID uint16
-	streams      int
-	closeIdle    *atomic.Bool
+	quicConn       *quic.Conn
+	rawConn        io.Closer
+	connDone       chan struct{}
+	connErr        error
+	access         sync.RWMutex
+	udpConnMap     map[uint16]*udpPacketConn
+	udpSessionID   uint16
+	streams        int
+	closeIdle      *atomic.Bool
+	fragmentBudget *udpFragmentBudget
 }
 
 func (c *clientQUICConnection) active() bool {

@@ -621,12 +621,13 @@ func (c *Client) authenticateAndWrap(ctx context.Context, rawConn io.Closer, cre
 		))
 	}
 	conn := &clientQUICConnection{
-		quicConn:    quicConn,
-		rawConn:     rawConn,
-		connDone:    make(chan struct{}),
-		udpDisabled: !authResponse.UDPEnabled,
-		udpConnMap:  make(map[uint32]*udpPacketConn),
-		closeIdle:   &c.closeIdle,
+		quicConn:       quicConn,
+		rawConn:        rawConn,
+		connDone:       make(chan struct{}),
+		udpDisabled:    !authResponse.UDPEnabled,
+		udpConnMap:     make(map[uint32]*udpPacketConn),
+		closeIdle:      &c.closeIdle,
+		fragmentBudget: newUDPConnectionFragmentBudget(),
 	}
 	if !c.udpDisabled {
 		go c.loopMessages(conn)
@@ -672,6 +673,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	clientPacketConn = newUDPPacketConn(c.ctx, conn.quicConn, func() {
 		conn.releaseUDPSession(sessionID, clientPacketConn)
 	})
+	clientPacketConn.defragger.setConnectionBudget(conn.fragmentBudget)
 	conn.access.Lock()
 	select {
 	case <-conn.connDone:
@@ -739,16 +741,17 @@ type clientOffer struct {
 }
 
 type clientQUICConnection struct {
-	quicConn     *quic.Conn
-	rawConn      io.Closer
-	connDone     chan struct{}
-	connErr      error
-	udpDisabled  bool
-	access       sync.RWMutex
-	udpConnMap   map[uint32]*udpPacketConn
-	udpSessionID uint32
-	streams      int
-	closeIdle    *atomic.Bool
+	quicConn       *quic.Conn
+	rawConn        io.Closer
+	connDone       chan struct{}
+	connErr        error
+	udpDisabled    bool
+	access         sync.RWMutex
+	udpConnMap     map[uint32]*udpPacketConn
+	udpSessionID   uint32
+	streams        int
+	closeIdle      *atomic.Bool
+	fragmentBudget *udpFragmentBudget
 }
 
 func (c *clientQUICConnection) active() bool {

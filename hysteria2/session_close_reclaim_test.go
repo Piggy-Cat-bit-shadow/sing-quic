@@ -11,9 +11,7 @@ import (
 )
 
 func hysteria2DefraggerEntries(conn *udpPacketConn) int {
-	count := 0
-	conn.defragger.packetMap.Range(func(uint16, *packetItem) { count++ })
-	return count
+	return conn.defragger.entryCount()
 }
 
 func TestHysteria2UDPConnCloseReclaimsQueuedAndFragmentState(t *testing.T) {

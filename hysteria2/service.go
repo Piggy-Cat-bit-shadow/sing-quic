@@ -235,11 +235,12 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 
 func (s *Service[U]) handleConnection(connection *quic.Conn) {
 	session := &serverSession[U]{
-		Service:    s,
-		ctx:        s.ctx,
-		quicConn:   connection,
-		connDone:   make(chan struct{}),
-		udpConnMap: make(map[uint32]*udpPacketConn),
+		Service:        s,
+		ctx:            s.ctx,
+		quicConn:       connection,
+		connDone:       make(chan struct{}),
+		udpConnMap:     make(map[uint32]*udpPacketConn),
+		fragmentBudget: newUDPConnectionFragmentBudget(),
 	}
 	httpServer := http3.Server{
 		Handler:          session,
@@ -251,16 +252,17 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
 
 type serverSession[U comparable] struct {
 	*Service[U]
-	ctx           context.Context
-	quicConn      *quic.Conn
-	connAccess    sync.Mutex
-	connDone      chan struct{}
-	connErr       error
-	authenticated bool
-	authUser      U
-	authAccess    sync.RWMutex
-	udpAccess     sync.RWMutex
-	udpConnMap    map[uint32]*udpPacketConn
+	ctx            context.Context
+	quicConn       *quic.Conn
+	connAccess     sync.Mutex
+	connDone       chan struct{}
+	connErr        error
+	authenticated  bool
+	authUser       U
+	authAccess     sync.RWMutex
+	udpAccess      sync.RWMutex
+	udpConnMap     map[uint32]*udpPacketConn
+	fragmentBudget *udpFragmentBudget
 }
 
 func (s *serverSession[U]) authenticatedUser() (U, bool) {

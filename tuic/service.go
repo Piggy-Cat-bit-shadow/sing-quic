@@ -177,12 +177,17 @@ func (s *Service[U]) Close() error {
 func (s *Service[U]) handleConnection(connection *quic.Conn) {
 	setCongestion(s.ctx, connection, s.congestionControl)
 	session := &serverSession[U]{
-		Service:    s,
-		ctx:        s.ctx,
-		quicConn:   connection,
-		connDone:   make(chan struct{}),
-		authDone:   make(chan struct{}),
-		udpConnMap: make(map[uint16]*udpPacketConn),
+		Service:         s,
+		ctx:             s.ctx,
+		quicConn:        connection,
+		connDone:        make(chan struct{}),
+		authDone:        make(chan struct{}),
+		udpConnMap:      make(map[uint16]*udpPacketConn),
+		fragmentBudget:  newUDPConnectionFragmentBudget(),
+		pendingBudget:   newUDPFragmentBudget(maxPendingTUICBytesPerConnection, maxPendingTUICFragmentsPerConnection, 0),
+		pendingMessages: make(map[uint16][]*udpMessage),
+		pendingExpires:  make(map[uint16]time.Time),
+		pendingTTL:      udpFragmentTTL,
 	}
 	session.handle()
 }
@@ -204,8 +209,16 @@ type serverSession[U comparable] struct {
 	// non-first fragment with Address=None may arrive first. Keep it here, not
 	// in a new relay session: the destination of that fragment is not a target
 	// and must never become the route decision for the session.
-	pendingAccess   sync.Mutex
-	pendingMessages map[uint16][]*udpMessage
+	pendingAccess    sync.Mutex
+	pendingMessages  map[uint16][]*udpMessage
+	pendingExpires   map[uint16]time.Time
+	pendingBytes     int
+	pendingFragments int
+	pendingBudget    *udpFragmentBudget
+	pendingTTL       time.Duration
+	pendingTimer     *time.Timer
+	pendingTimerGen  uint64
+	fragmentBudget   *udpFragmentBudget
 }
 
 func (s *serverSession[U]) handle() {
@@ -434,13 +447,9 @@ func (s *serverSession[U]) closeWithError(err error) {
 	s.udpAccess.Lock()
 	udpConnMap := s.udpConnMap
 	s.udpConnMap = make(map[uint16]*udpPacketConn)
-	pendingMessages := s.pendingMessages
-	s.pendingMessages = nil
+	s.clearPendingLocked()
 	s.udpAccess.Unlock()
 	s.pendingAccess.Unlock()
-	for _, messages := range pendingMessages {
-		releaseMessages(messages)
-	}
 	for _, udpConn := range udpConnMap {
 		udpConn.closeWithError(err)
 	}

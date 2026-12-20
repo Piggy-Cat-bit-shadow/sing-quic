@@ -42,6 +42,7 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage) {
 		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, user), s.quicConn, func() {
 			s.removeUDPSession(sessionID, newConn)
 		})
+		newConn.defragger.setConnectionBudget(s.fragmentBudget)
 		newConn.sessionID = sessionID
 		return newConn
 	})
