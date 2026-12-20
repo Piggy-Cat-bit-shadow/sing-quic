@@ -292,8 +292,9 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		return nil, err
 	}
 	var sessionID uint16
-	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, c.udpStream, false, func() {
-		conn.releaseUDPSession(sessionID)
+	var clientPacketConn *udpPacketConn
+	clientPacketConn = newUDPPacketConn(c.ctx, conn.quicConn, c.udpStream, false, func() {
+		conn.releaseUDPSession(sessionID, clientPacketConn)
 	})
 	conn.access.Lock()
 	select {
@@ -409,9 +410,11 @@ func (c *clientQUICConnection) releaseStream(keepSession bool) {
 	}
 }
 
-func (c *clientQUICConnection) releaseUDPSession(sessionID uint16) {
+func (c *clientQUICConnection) releaseUDPSession(sessionID uint16, expected *udpPacketConn) {
 	c.access.Lock()
-	delete(c.udpConnMap, sessionID)
+	if c.udpConnMap[sessionID] == expected {
+		delete(c.udpConnMap, sessionID)
+	}
 	closed := c.closeIdle.Load() && c.streams == 0 && len(c.udpConnMap) == 0 && c.markClosedLocked(os.ErrClosed)
 	c.access.Unlock()
 	if closed {

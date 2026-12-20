@@ -52,6 +52,7 @@ type Service[U comparable] struct {
 	tlsConfig     aTLS.ServerConfig
 	quicConfig    *quic.Config
 	userMap       map[string]U
+	userAccess    sync.RWMutex
 	udpDisabled   bool
 	udpTimeout    time.Duration
 	handler       ServerHandler
@@ -105,7 +106,16 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
 	for i, user := range userList {
 		userMap[passwordList[i]] = user
 	}
+	s.userAccess.Lock()
 	s.userMap = userMap
+	s.userAccess.Unlock()
+}
+
+func (s *Service[U]) lookupUser(password string) (U, bool) {
+	s.userAccess.RLock()
+	defer s.userAccess.RUnlock()
+	user, loaded := s.userMap[password]
+	return user, loaded
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -177,7 +187,7 @@ func (s *serverSession[U]) handleConnection() {
 		s.closeWithError0(ErrorCodeProtocolError, E.Cause(err, "read client hello"))
 		return
 	}
-	user, loaded := s.userMap[clientHello.Auth]
+	user, loaded := s.lookupUser(clientHello.Auth)
 	if !loaded {
 		WriteServerHello(controlStream, ServerHello{
 			OK:      false,
@@ -241,12 +251,11 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 			})
 		}
 		var sessionID uint32
-		udpConn := newUDPPacketConn(ctx, s.quicConn, func() {
+		var udpConn *udpPacketConn
+		udpConn = newUDPPacketConn(ctx, s.quicConn, func() {
 			stream.CancelRead(0)
 			stream.Close()
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
+			s.removeUDPSession(sessionID, udpConn)
 		})
 		s.udpAccess.Lock()
 		s.udpSessionID++
@@ -274,6 +283,14 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 		udpConn.closeWithError(E.Cause(net.ErrClosed, "hold stream closed"))
 	}
 	return nil
+}
+
+func (s *serverSession[U]) removeUDPSession(sessionID uint32, expected *udpPacketConn) {
+	s.udpAccess.Lock()
+	if s.udpConnMap[sessionID] == expected {
+		delete(s.udpConnMap, sessionID)
+	}
+	s.udpAccess.Unlock()
 }
 
 func (s *serverSession[U]) closeWithError(err error) {

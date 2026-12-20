@@ -312,9 +312,7 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		s.udpAccess.RUnlock()
 		if loaded {
 			udpConn.closeWithError(E.New("remote closed"))
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
+			s.removeUDPSession(sessionID, udpConn)
 		}
 		return nil
 	default:

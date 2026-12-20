@@ -40,17 +40,30 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage) {
 	udpConn, loaded := s.udpConnMap[sessionID]
 	s.udpAccess.RUnlock()
 	if !loaded || common.Done(udpConn.ctx) {
-		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, func() {
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
+		user, _ := s.authenticatedUser()
+		var newConn *udpPacketConn
+		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, user), s.quicConn, func() {
+			s.removeUDPSession(sessionID, newConn)
 		})
-		udpConn.sessionID = sessionID
+		newConn.sessionID = sessionID
 		s.udpAccess.Lock()
-		s.udpConnMap[sessionID] = udpConn
+		s.udpConnMap[sessionID] = newConn
 		s.udpAccess.Unlock()
-		newCtx, newConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
-		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(message.destination).Unwrap(), nil)
+		newCtx, wrappedConn := canceler.NewPacketConn(newConn.ctx, newConn, s.udpTimeout)
+		go s.handler.NewPacketConnectionEx(newCtx, wrappedConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(message.destination).Unwrap(), nil)
+		udpConn = newConn
 	}
 	udpConn.inputPacket(message)
+}
+
+// removeUDPSession removes only the exact packet connection that registered
+// this cleanup. A closed session's asynchronous Close/onDestroy can run after
+// the same ID has already been reused for a replacement session; deleting by
+// ID alone would evict the live replacement.
+func (s *serverSession[U]) removeUDPSession(sessionID uint32, expected *udpPacketConn) {
+	s.udpAccess.Lock()
+	if s.udpConnMap[sessionID] == expected {
+		delete(s.udpConnMap, sessionID)
+	}
+	s.udpAccess.Unlock()
 }

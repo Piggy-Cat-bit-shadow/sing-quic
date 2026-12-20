@@ -78,7 +78,18 @@ func Discover(ctx context.Context, conn net.PacketConn, servers []netip.AddrPort
 	if err != nil {
 		return nil, err
 	}
+	// ReadFrom cannot select on ctx, so cancel a blocked read by moving its
+	// deadline. Wait for a callback that already started before clearing the
+	// deadline again, or it could clear the deadline after we return.
+	watchDone := make(chan struct{})
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+		close(watchDone)
+	})
 	defer func() {
+		if !stopWatch() {
+			<-watchDone
+		}
 		_ = conn.SetReadDeadline(time.Time{})
 	}()
 	buffer := make([]byte, 1500)

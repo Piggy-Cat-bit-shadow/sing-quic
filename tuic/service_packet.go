@@ -58,17 +58,28 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool)
 	udpConn, loaded := s.udpConnMap[sessionID]
 	s.udpAccess.RUnlock()
 	if !loaded || common.Done(udpConn.ctx) {
-		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
+		var newConn *udpPacketConn
+		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
+			s.removeUDPSession(sessionID, newConn)
 		})
-		udpConn.sessionID = sessionID
+		newConn.sessionID = sessionID
 		s.udpAccess.Lock()
-		s.udpConnMap[sessionID] = udpConn
+		s.udpConnMap[sessionID] = newConn
 		s.udpAccess.Unlock()
-		newCtx, newConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
-		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), message.destination, nil)
+		newCtx, wrappedConn := canceler.NewPacketConn(newConn.ctx, newConn, s.udpTimeout)
+		go s.handler.NewPacketConnectionEx(newCtx, wrappedConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), message.destination, nil)
+		udpConn = newConn
 	}
 	udpConn.inputPacket(message)
+}
+
+// removeUDPSession deletes only the exact packet connection that registered
+// this cleanup. TUIC's 16-bit session IDs are reused; a late onDestroy from an
+// old session must not erase the replacement session that now owns the key.
+func (s *serverSession[U]) removeUDPSession(sessionID uint16, expected *udpPacketConn) {
+	s.udpAccess.Lock()
+	if s.udpConnMap[sessionID] == expected {
+		delete(s.udpConnMap, sessionID)
+	}
+	s.udpAccess.Unlock()
 }

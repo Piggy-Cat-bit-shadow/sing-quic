@@ -403,10 +403,11 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 		stream.Close()
 		return nil, E.New("remote error: ", response.Message)
 	}
-	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
+	var clientPacketConn *udpPacketConn
+	clientPacketConn = newUDPPacketConn(c.ctx, conn.quicConn, func() {
 		stream.CancelRead(0)
 		stream.Close()
-		conn.releaseUDPSession(response.UDPSessionID)
+		conn.releaseUDPSession(response.UDPSessionID, clientPacketConn)
 	})
 	conn.access.Lock()
 	select {
@@ -538,9 +539,11 @@ func (c *clientQUICConnection) releaseStream(keepSession bool) {
 	}
 }
 
-func (c *clientQUICConnection) releaseUDPSession(sessionID uint32) {
+func (c *clientQUICConnection) releaseUDPSession(sessionID uint32, expected *udpPacketConn) {
 	c.access.Lock()
-	delete(c.udpConnMap, sessionID)
+	if c.udpConnMap[sessionID] == expected {
+		delete(c.udpConnMap, sessionID)
+	}
 	closed := c.closeIdle.Load() && c.streams == 0 && len(c.udpConnMap) == 0 && c.markClosedLocked(os.ErrClosed)
 	c.access.Unlock()
 	if closed {

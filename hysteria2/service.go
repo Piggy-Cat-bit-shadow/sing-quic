@@ -69,6 +69,7 @@ type Service[U comparable] struct {
 	tlsConfig             aTLS.ServerConfig
 	quicConfig            *quic.Config
 	userMap               map[string]U
+	userAccess            sync.RWMutex
 	udpDisabled           bool
 	udpTimeout            time.Duration
 	handler               ServerHandler
@@ -156,7 +157,16 @@ func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
 	for i, user := range userList {
 		userMap[passwordList[i]] = user
 	}
+	s.userAccess.Lock()
 	s.userMap = userMap
+	s.userAccess.Unlock()
+}
+
+func (s *Service[U]) lookupUser(password string) (U, bool) {
+	s.userAccess.RLock()
+	defer s.userAccess.RUnlock()
+	user, loaded := s.userMap[password]
+	return user, loaded
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -248,13 +258,22 @@ type serverSession[U comparable] struct {
 	connErr       error
 	authenticated bool
 	authUser      U
+	authAccess    sync.RWMutex
 	udpAccess     sync.RWMutex
 	udpConnMap    map[uint32]*udpPacketConn
 }
 
+func (s *serverSession[U]) authenticatedUser() (U, bool) {
+	s.authAccess.RLock()
+	defer s.authAccess.RUnlock()
+	return s.authUser, s.authenticated
+}
+
 func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+		s.authAccess.Lock()
 		if s.authenticated {
+			s.authAccess.Unlock()
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 				UDPEnabled: !s.udpDisabled,
 				Rx:         s.receiveBPS,
@@ -264,19 +283,23 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request := protocol.AuthRequestFromHeader(r.Header)
-		user, loaded := s.userMap[request.Auth]
+		user, loaded := s.lookupUser(request.Auth)
 		if !loaded {
+			s.authAccess.Unlock()
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return
 		}
-		s.authUser = user
-		s.authenticated = true
-		var rxAuto bool
+		// Check every rejection condition before committing the authenticated state.
+		// Marking the session authenticated first let a masqueraded request leave the
+		// connection usable for a second /auth request or a TCP stream.
 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
+			s.authAccess.Unlock()
 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return
-		} else if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
+		}
+		var rxAuto bool
+		if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
 			rx := request.Rx
 			if s.sendBPS > 0 && rx > s.sendBPS {
 				rx = s.sendBPS
@@ -289,12 +312,8 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			))
 			rxAuto = true
 		}
-		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
-			UDPEnabled: !s.udpDisabled,
-			Rx:         s.receiveBPS,
-			RxAuto:     rxAuto,
-		})
-		w.WriteHeader(protocol.StatusAuthOK)
+		s.authUser = user
+		s.authenticated = true
 		if s.ctx.Done() != nil {
 			go func() {
 				select {
@@ -307,13 +326,23 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.udpDisabled {
 			go s.loopMessages()
 		}
+		s.authAccess.Unlock()
+		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+			UDPEnabled: !s.udpDisabled,
+			Rx:         s.receiveBPS,
+			RxAuto:     rxAuto,
+		})
+		w.WriteHeader(protocol.StatusAuthOK)
 	} else {
 		s.masqueradeHandler.ServeHTTP(w, r)
 	}
 }
 
 func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if !s.authenticated || err != nil {
+	if err != nil {
+		return false, nil
+	}
+	if _, authenticated := s.authenticatedUser(); !authenticated {
 		return false, nil
 	}
 	if frameType != protocol.FrameTypeTCPRequest {
@@ -344,7 +373,8 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 	if len(destination.Fqdn) > 255 {
 		return E.New("fqdn too long")
 	}
-	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, s.authUser), &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), destination, nil)
+	user, _ := s.authenticatedUser()
+	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, user), &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), destination, nil)
 	return nil
 }
 
