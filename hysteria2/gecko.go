@@ -243,12 +243,14 @@ type GeckoPacketConn struct {
 	net.PacketConn
 	codec      *GeckoCodec
 	readAccess sync.Mutex
+	readBuffer []byte
 }
 
 func NewGeckoConn(conn net.PacketConn, password []byte, minPacketSize, maxPacketSize int) net.PacketConn {
 	return &GeckoPacketConn{
 		PacketConn: conn,
 		codec:      NewGeckoCodec(password, minPacketSize, maxPacketSize),
+		readBuffer: make([]byte, max(maxPacketSize, geckoMaxOnWireSize)),
 	}
 }
 
@@ -256,12 +258,20 @@ func (g *GeckoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	g.readAccess.Lock()
 	defer g.readAccess.Unlock()
 	for {
-		n, addr, err := g.PacketConn.ReadFrom(p)
+		// quic-go's connected PacketConn receive buffer is protocol.MaxReceivePacketSize
+		// (1472), while a valid Gecko frame may be padded up to maxPacketSize (2048).
+		// Reading into the caller's short buffer would silently truncate such a
+		// datagram and make the handshake time out. Consume the whole frame into
+		// this connection's buffer before decoding and copying the inner packet to p.
+		n, addr, err := g.PacketConn.ReadFrom(g.readBuffer)
 		if err != nil {
 			return n, addr, err
 		}
-		packet, decoded := g.codec.Decode(p[:n:len(p)], addr)
+		packet, decoded := g.codec.Decode(g.readBuffer[:n:len(g.readBuffer)], addr)
 		if decoded {
+			if len(packet) > len(p) {
+				continue
+			}
 			return copy(p, packet), addr, nil
 		}
 	}
@@ -291,6 +301,7 @@ type GeckoConn struct {
 	readAccess       sync.Mutex
 	reassemblyAccess sync.Mutex
 	reassembly       map[uint8]*geckoReassemblyEntry
+	readBuffer       []byte
 
 	lastSweep time.Time
 }
@@ -301,6 +312,7 @@ func NewGeckoClientConn(conn net.Conn, password []byte, minPacketSize, maxPacket
 		minPacketSize: minPacketSize,
 		maxPacketSize: maxPacketSize,
 		reassembly:    make(map[uint8]*geckoReassemblyEntry),
+		readBuffer:    make([]byte, max(maxPacketSize, geckoMaxOnWireSize)),
 		lastSweep:     time.Now(),
 	}
 }
@@ -367,23 +379,30 @@ func (g *GeckoConn) Read(p []byte) (int, error) {
 	g.readAccess.Lock()
 	defer g.readAccess.Unlock()
 	for {
-		n, err := g.Conn.Read(p)
+		readBuffer := g.readBuffer
+		if len(p) > len(readBuffer) {
+			readBuffer = p
+		}
+		n, err := g.Conn.Read(readBuffer)
 		if err != nil {
 			return n, err
 		}
 		if n == 0 {
 			continue
 		}
-		if p[0]&geckoFragmentFlag == 0 {
-			return n, nil
+		if readBuffer[0]&geckoFragmentFlag == 0 {
+			if n > len(p) {
+				continue
+			}
+			return copy(p, readBuffer[:n]), nil
 		}
 		if n < geckoHeaderLen {
 			continue
 		}
-		msgID := p[1]
-		chunkIdx := p[2] >> 4
-		totalChunks := p[2] & 0x0f
-		padLen := binary.BigEndian.Uint16(p[3:5])
+		msgID := readBuffer[1]
+		chunkIdx := readBuffer[2] >> 4
+		totalChunks := readBuffer[2] & 0x0f
+		padLen := binary.BigEndian.Uint16(readBuffer[3:5])
 		if totalChunks < geckoMinChunks || totalChunks > geckoMaxChunks {
 			continue
 		}
@@ -394,7 +413,7 @@ func (g *GeckoConn) Read(p []byte) (int, error) {
 		if payloadStart > n {
 			continue
 		}
-		out, ready := g.acceptChunk(msgID, chunkIdx, totalChunks, p[payloadStart:n])
+		out, ready := g.acceptChunk(msgID, chunkIdx, totalChunks, readBuffer[payloadStart:n])
 		if !ready || len(out) > len(p) {
 			continue
 		}

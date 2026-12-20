@@ -1,0 +1,21 @@
+package tuic
+
+import "testing"
+
+func FuzzRound26TUICDecodeUDPMessage(f *testing.F) {
+	f.Add([]byte{
+		0, 1, 0, 7, 0, 0, 0, 1, 0, 0, 0, 4, 1, 1, 2, 3, 4, 0x14, 0xe9, 'd', 'a', 't', 'a',
+	})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 65535 {
+			data = data[:65535]
+		}
+		message := allocMessage()
+		err := decodeUDPMessage(message, data)
+		if err != nil {
+			message.releaseMessage()
+		} else {
+			message.releaseMessage()
+		}
+	})
+}

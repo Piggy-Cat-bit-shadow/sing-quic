@@ -234,6 +234,18 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 }
 
 func (c *Client) clientHandshake(conn *quic.Conn) error {
+	// DialEarly returns as soon as 0-RTT keys are ready on a resumed session,
+	// before the server's Finished has installed the exporter. TUIC's token is
+	// defined from that exporter, so an early ExportKeyingMaterial call fails
+	// with "unavailable when neither TLS 1.3 nor ... negotiated". Wait for the
+	// handshake that this token is bound to before opening the auth stream:
+	// opening a stream in this early-conn window also races quic-go's stream-map
+	// transport-parameter update.
+	select {
+	case <-conn.HandshakeComplete():
+	case <-conn.Context().Done():
+		return context.Cause(conn.Context())
+	}
 	authStream, err := conn.OpenUniStream()
 	if err != nil {
 		return E.Cause(err, "open handshake stream")
@@ -515,6 +527,22 @@ func (c *clientConn) Close() error {
 	c.Stream.SetWriteDeadline(time.Now())
 	c.closeOnce.Do(func() { c.parent.releaseStream(c.keepSession) })
 	return err
+}
+
+// CloseWrite sends the QUIC stream FIN without cancelling the receive side.
+// TCP relays use this to signal upload EOF and still read the peer's response.
+// If the stream has not carried its Connect request yet, send that header
+// first: a bare FIN is not a TUIC Connect command.
+func (c *clientConn) CloseWrite() error {
+	if c.Stream == nil {
+		return nil
+	}
+	if !c.requestWritten {
+		if _, err := c.Write(nil); err != nil {
+			return err
+		}
+	}
+	return qtls.WrapError(c.Stream.Close())
 }
 
 func (c *clientConn) LocalAddr() net.Addr {

@@ -390,3 +390,16 @@ func (c *serverConn) Close() error {
 	c.Stream.SetWriteDeadline(time.Now())
 	return err
 }
+
+// CloseWrite ends only the response direction. A TCP target can finish its
+// response while the client is still uploading, so the server must send FIN
+// without cancelling the receive side. Ensure the mandatory ServerResponse
+// header precedes a FIN even when the response body is empty.
+func (c *serverConn) CloseWrite() error {
+	if !c.responseWritten {
+		if err := c.HandshakeSuccess(); err != nil {
+			return err
+		}
+	}
+	return qtls.WrapError(c.Stream.Close())
+}

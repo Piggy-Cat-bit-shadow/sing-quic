@@ -650,3 +650,19 @@ func (c *clientConn) Close() error {
 	c.closeOnce.Do(func() { c.parent.releaseStream(c.keepSession) })
 	return err
 }
+
+// CloseWrite sends the QUIC stream FIN without cancelling the receive side,
+// which is what a TCP relay needs after the upload has reached EOF. Send the
+// ClientRequest header first when no payload (not even an empty one) has gone
+// out yet: a bare FIN carries no target address.
+func (c *clientConn) CloseWrite() error {
+	if c.Stream == nil {
+		return nil
+	}
+	if !c.requestWritten {
+		if _, err := c.Write(nil); err != nil {
+			return err
+		}
+	}
+	return qtls.WrapError(c.Stream.Close())
+}

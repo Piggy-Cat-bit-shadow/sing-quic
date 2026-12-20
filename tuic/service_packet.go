@@ -8,6 +8,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
+const maxPendingTUICFragmentsPerSession = 255
+
 func (s *serverSession[U]) loopMessages() {
 	select {
 	case <-s.connDone:
@@ -54,6 +56,48 @@ func (s *serverSession[U]) handleMessage(data []byte) error {
 
 func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool) {
 	sessionID := message.sessionID
+	// Address=None is defined only for non-first fragments. A QUIC datagram
+	// can deliver such a fragment before fragment 0, whose address is the
+	// target. Buffer the orphan until a destination-bearing fragment creates
+	// the relay session; starting the handler now would route a valid target as
+	// the invalid address :0 (and would make that empty address the session's
+	// policy decision).
+	if message.fragmentTotal > 1 && !message.destination.IsValid() {
+		s.pendingAccess.Lock()
+		select {
+		case <-s.connDone:
+			s.pendingAccess.Unlock()
+			message.releaseMessage()
+			return
+		default:
+		}
+		s.udpAccess.RLock()
+		existing := s.udpConnMap[sessionID]
+		s.udpAccess.RUnlock()
+		if existing == nil || common.Done(existing.ctx) {
+			if s.pendingMessages == nil {
+				s.pendingMessages = make(map[uint16][]*udpMessage)
+			}
+			pending := s.pendingMessages[sessionID]
+			if len(pending) >= maxPendingTUICFragmentsPerSession {
+				s.pendingAccess.Unlock()
+				message.releaseMessage()
+				return
+			}
+			s.pendingMessages[sessionID] = append(pending, message)
+			s.pendingAccess.Unlock()
+			return
+		}
+		s.pendingAccess.Unlock()
+		existing.inputPacket(message)
+		return
+	}
+	s.pendingAccess.Lock()
+	var pending []*udpMessage
+	if s.pendingMessages != nil {
+		pending = s.pendingMessages[sessionID]
+		delete(s.pendingMessages, sessionID)
+	}
 	udpConn, created := s.getOrCreateUDPSession(sessionID, func() *udpPacketConn {
 		var newConn *udpPacketConn
 		newConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
@@ -63,6 +107,8 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool)
 		return newConn
 	})
 	if udpConn == nil {
+		s.pendingAccess.Unlock()
+		releaseMessages(pending)
 		message.releaseMessage()
 		return
 	}
@@ -70,7 +116,11 @@ func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool)
 		newCtx, wrappedConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
 		go s.handler.NewPacketConnectionEx(newCtx, wrappedConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), message.destination, nil)
 	}
+	for _, pendingMessage := range pending {
+		udpConn.inputPacket(pendingMessage)
+	}
 	udpConn.inputPacket(message)
+	s.pendingAccess.Unlock()
 }
 
 // getOrCreateUDPSession keeps the lookup and insertion in one locked section

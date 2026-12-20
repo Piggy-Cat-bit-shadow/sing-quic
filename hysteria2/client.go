@@ -903,5 +903,10 @@ func (c *clientConn) CloseWrite() error {
 	if c.Stream == nil {
 		return nil
 	}
+	if !c.requestWritten {
+		if _, err := c.Write(nil); err != nil {
+			return err
+		}
+	}
 	return qtls.WrapError(c.Stream.Close())
 }

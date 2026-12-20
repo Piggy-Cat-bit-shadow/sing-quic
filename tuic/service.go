@@ -199,6 +199,13 @@ type serverSession[U comparable] struct {
 	authUser   U
 	udpAccess  sync.RWMutex
 	udpConnMap map[uint16]*udpPacketConn
+	// TUIC's first-fragment address rule means a valid fragment 0 normally
+	// arrives before any later fragment. QUIC datagrams are unordered, so a
+	// non-first fragment with Address=None may arrive first. Keep it here, not
+	// in a new relay session: the destination of that fragment is not a target
+	// and must never become the route decision for the session.
+	pendingAccess   sync.Mutex
+	pendingMessages map[uint16][]*udpMessage
 }
 
 func (s *serverSession[U]) handle() {
@@ -260,6 +267,17 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		user, loaded := users.userMap[userUUID]
 		if !loaded {
 			return E.New("authentication: unknown user ", uuid.UUID(userUUID))
+		}
+		// An EarlyListener may hand us a connection as soon as its 0-RTT data
+		// is readable. The exporter is installed only after Finished, so do not
+		// reject a peer that started its authentication stream in the same
+		// handshake. Wait for the handshake (or connection failure) first.
+		select {
+		case <-s.quicConn.HandshakeComplete():
+		case <-s.connDone:
+			return s.connErr
+		case <-s.quicConn.Context().Done():
+			return context.Cause(s.quicConn.Context())
 		}
 		handshakeState := s.quicConn.ConnectionState()
 		tuicToken, err := handshakeState.TLS.ExportKeyingMaterial(string(userUUID[:]), []byte(users.passwordMap[user]), 32)
@@ -375,7 +393,7 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 		destination: destination,
 	}
 	if !buffer.IsEmpty() {
-		conn = bufio.NewCachedConn(conn, buffer.ToOwned())
+		conn = &cachedServerConn{CachedConn: bufio.NewCachedConn(conn, buffer.ToOwned())}
 	}
 	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, s.authUser), conn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), destination, nil)
 	return nil
@@ -412,10 +430,17 @@ func (s *serverSession[U]) closeWithError(err error) {
 	} else {
 		s.logger.Error(E.Cause(err, "connection failed"))
 	}
+	s.pendingAccess.Lock()
 	s.udpAccess.Lock()
 	udpConnMap := s.udpConnMap
 	s.udpConnMap = make(map[uint16]*udpPacketConn)
+	pendingMessages := s.pendingMessages
+	s.pendingMessages = nil
 	s.udpAccess.Unlock()
+	s.pendingAccess.Unlock()
+	for _, messages := range pendingMessages {
+		releaseMessages(messages)
+	}
 	for _, udpConn := range udpConnMap {
 		udpConn.closeWithError(err)
 	}
@@ -452,4 +477,22 @@ func (c *serverConn) Close() error {
 	// but a past write deadline does; buffered data and the FIN are unaffected.
 	c.Stream.SetWriteDeadline(time.Now())
 	return err
+}
+
+// CloseWrite sends the response-side FIN without cancelling the receive side,
+// so the client can keep uploading after the target has finished responding.
+func (c *serverConn) CloseWrite() error {
+	return qtls.WrapError(c.Stream.Close())
+}
+
+// cachedServerConn keeps the half-close capability visible when the first
+// payload bytes arrived together with the Connect header and are replayed by
+// bufio.CachedConn. CachedConn embeds net.Conn, so its promoted method set
+// does not include the optional CloseWrite method.
+type cachedServerConn struct {
+	*bufio.CachedConn
+}
+
+func (c *cachedServerConn) CloseWrite() error {
+	return N.CloseWrite(c.Conn)
 }
