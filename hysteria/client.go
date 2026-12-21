@@ -171,16 +171,10 @@ func (c *Client) offer(ctx context.Context) (*clientQUICConnection, error) {
 			return nil, ctx.Err()
 		}
 	}
-	// A pending offer is shared by concurrent callers. Do not derive offerCtx
-	// from the foreground request ctx: a timed-out request must stop waiting for
-	// the shared result, but it must not tear down the background QUIC dial that
-	// may still be reused by later requests. The connection attempt is owned by
-	// the client lifetime context instead.
-	offerCtx := c.ctx
-	if offerCtx == nil {
-		offerCtx = context.Background()
-	}
-	offerCtx, cancel := context.WithCancelCause(offerCtx)
+	// A pending offer is shared by concurrent callers. Its lifetime belongs to
+	// the client, while the triggering demand's context values (traffic class,
+	// held-permit marker) must reach admission and the creation.
+	offerCtx, cancel := c.newOfferContext(ctx)
 	pending = &clientOffer{
 		done:   make(chan struct{}),
 		cancel: cancel,
@@ -195,6 +189,29 @@ func (c *Client) offer(ctx context.Context) (*clientQUICConnection, error) {
 		return pending.conn, pending.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	}
+}
+
+// newOfferContext builds the context for one shared creation. Its lifetime is
+// chained to the client context so a waiter that cancels or reaches its own
+// deadline cannot tear down a dial later waiters may still use. Its values
+// (traffic class, held permit) come from the demand that started the creation,
+// including when that demand itself has a short deadline.
+func (c *Client) newOfferContext(callerCtx context.Context) (context.Context, context.CancelCauseFunc) {
+	if callerCtx == nil {
+		callerCtx = context.Background()
+	}
+	lifetime := c.ctx
+	if lifetime == nil {
+		lifetime = context.Background()
+	}
+	offerCtx, cancel := context.WithCancelCause(context.WithoutCancel(callerCtx))
+	stop := context.AfterFunc(lifetime, func() {
+		cancel(context.Cause(lifetime))
+	})
+	return offerCtx, func(err error) {
+		stop()
+		cancel(err)
 	}
 }
 
