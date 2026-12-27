@@ -1,20 +1,44 @@
 package hysteria2
 
-import E "github.com/sagernet/sing/common/exceptions"
+import (
+	"encoding/binary"
+
+	"github.com/sagernet/sing-quic/internal/packetdispatch"
+	E "github.com/sagernet/sing/common/exceptions"
+)
+
+// beforeHandleMessage is nil in production. Deterministic ordering tests use
+// it to inject per-datagram processing latency before handleMessage.
+var beforeHandleMessage func([]byte)
 
 func (c *Client) loopMessages(conn *clientQUICConnection) {
+	handle := func(data []byte) error {
+		if beforeHandleMessage != nil {
+			beforeHandleMessage(data)
+		}
+		return c.handleMessage(conn, data)
+	}
+	dispatcher := packetdispatch.New(packetdispatch.DefaultQueueLimit, handle, conn.closeWithError)
+	defer func() {
+		dispatcher.Close()
+		dispatcher.Wait()
+	}()
 	for {
 		message, err := conn.quicConn.ReceiveDatagram(c.ctx)
 		if err != nil {
+			dispatcher.Close()
 			conn.closeWithError(E.Cause(err, "receive message"))
 			return
 		}
-		go func() {
-			hErr := c.handleMessage(conn, message)
-			if hErr != nil {
+		if len(message) < 4 {
+			if hErr := handle(message); hErr != nil {
+				dispatcher.Close()
 				conn.closeWithError(E.Cause(hErr, "handle message"))
+				return
 			}
-		}()
+			continue
+		}
+		dispatcher.Enqueue(uint64(binary.BigEndian.Uint32(message[:4])), message)
 	}
 }
 

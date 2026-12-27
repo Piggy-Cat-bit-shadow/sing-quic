@@ -1,27 +1,48 @@
 package tuic
 
 import (
+	"encoding/binary"
 	"io"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing-quic/internal/packetdispatch"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+// beforeHandleMessage is nil in production. Deterministic ordering tests use
+// it to inject per-datagram processing latency before handleMessage.
+var beforeHandleMessage func([]byte)
+
 func (c *Client) loopMessages(conn *clientQUICConnection) {
+	handle := func(data []byte) error {
+		if beforeHandleMessage != nil {
+			beforeHandleMessage(data)
+		}
+		return c.handleMessage(conn, data)
+	}
+	dispatcher := packetdispatch.New(packetdispatch.DefaultQueueLimit, handle, conn.closeWithError)
+	defer func() {
+		dispatcher.Close()
+		dispatcher.Wait()
+	}()
 	for {
 		message, err := conn.quicConn.ReceiveDatagram(c.ctx)
 		if err != nil {
+			dispatcher.Close()
 			conn.closeWithError(E.Cause(err, "receive message"))
 			return
 		}
-		go func() {
-			hErr := c.handleMessage(conn, message)
-			if hErr != nil {
-				conn.closeWithError(E.Cause(hErr, "handle message"))
-			}
-		}()
+		if len(message) >= 4 && message[0] == Version && message[1] == CommandPacket {
+			dispatcher.Enqueue(uint64(binary.BigEndian.Uint16(message[2:4])), message)
+			continue
+		}
+		if hErr := handle(message); hErr != nil {
+			dispatcher.Close()
+			conn.closeWithError(E.Cause(hErr, "handle message"))
+			return
+		}
 	}
 }
 
