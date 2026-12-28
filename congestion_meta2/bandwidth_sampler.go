@@ -2,6 +2,7 @@ package congestion
 
 import (
 	"math"
+	"math/bits"
 	"time"
 
 	"github.com/sagernet/quic-go/congestion"
@@ -867,8 +868,26 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	if bandwidth == 0 || delta <= 0 {
+		return 0
+	}
+	microseconds := delta.Microseconds()
+	if microseconds == 0 {
+		return 0
+	}
+	// Use microseconds as canonical bde8d2c8158b does: the former nanosecond product
+	// overflowed int64 on ordinary high bandwidth-delay products. Do the remaining
+	// multiply in 128 bits so an extreme bandwidth still cannot wrap negative.
+	const divisor = uint64(time.Second/time.Microsecond) * 8
+	high, low := bits.Mul64(uint64(bandwidth), uint64(microseconds))
+	if high >= divisor {
+		return congestion.ByteCount(math.MaxInt64)
+	}
+	quotient, _ := bits.Div64(high, low, divisor)
+	if quotient > math.MaxInt64 {
+		return congestion.ByteCount(math.MaxInt64)
+	}
+	return congestion.ByteCount(quotient)
 }
 
 func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {
